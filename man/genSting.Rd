@@ -14,7 +14,7 @@ Takes Stingray light cones and converts to apparent and absolute SEDs.
 }
 \usage{
 genSting(file_sting = NULL, path_shark = ".", path_out = ",", 
-    h = "get", cores_per_subvolume = 1, cores_per_snapshot = 4, 
+    h = "get", cores_per_subvolume = NULL, cores_per_snapshot = 4, 
     children_outfile = "/dev/null", filters = c("FUV_GALEX", 
         "NUV_GALEX", "u_SDSS", "g_SDSS", "r_SDSS", "i_SDSS", 
         "Z_VISTA", "Y_VISTA", "J_VISTA", "H_VISTA", "K_VISTA", 
@@ -60,10 +60,10 @@ Integer vector; a list of Shark SAM galaxies to be extracted from a given snapsh
 Numeric scalar; little-h assumed in Shark (needed to convert SFRs to actual SFR since they use Msun/yr/h). If set to "get" (default) it will inherit the redshift from the target Stingray HDF5 file, which is probably what you want most of the time.
 }
   \item{cores_per_subvolume}{
-Integer scalar; number of cores to process a subvolume's snapshot on. This multiplied by \code{cores_per_snapshot} yields the total number of processes that will work in parallel.
+Deprecated and ignored (a warning is given if it is set). All galaxies are now processed by a single cluster of \code{cores_per_snapshot} workers.
 }
   \item{cores_per_snapshot}{
-Integer scalar; number of cores to process a snapshot's galaxies on. This multiplied by \code{cores_per_subvolume} yields the total number of processes that will work in parallel.
+Integer scalar; total number of worker processes. One cluster of this size is started once and used for all snapshots and subvolumes.
 }
   \item{children_output}{
 Character scalar; file where parallel worker's outputs will be dumped to. It is given as-is to SNOW's \code{makeCluster}.
