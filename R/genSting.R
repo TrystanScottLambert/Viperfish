@@ -9,7 +9,7 @@
     invisible(result)
 }
 
-genSting = function(file_sting=NULL, path_shark='.', path_out='.', h='get', cores_per_subvolume=1,
+genSting = function(file_sting=NULL, path_shark='.', path_out='.', h='get', cores_per_subvolume=NULL,
                   cores_per_snapshot=4, children_outfile="/dev/null",
                   filters=c('FUV_GALEX', 'NUV_GALEX', 'u_SDSS', 'g_SDSS', 'r_SDSS', 'i_SDSS',
                   'Z_VISTA', 'Y_VISTA', 'J_VISTA', 'H_VISTA', 'K_VISTA', 'W1_WISE', 'W2_WISE',
@@ -30,7 +30,9 @@ genSting = function(file_sting=NULL, path_shark='.', path_out='.', h='get', core
 
   assertCharacter(path_shark, max.len=1)
   assertAccess(path_shark, access='r')
-  assertInt(cores_per_subvolume)
+  if(!is.null(cores_per_subvolume)){
+    warning('cores_per_subvolume is deprecated and ignored: all galaxies are now processed by one cluster of cores_per_snapshot workers. Set cores_per_snapshot to the total number of workers you want.')
+  }
   assertInt(cores_per_snapshot)
   if(is.list(filters)){
     filterlist=TRUE
@@ -229,21 +231,35 @@ genSting = function(file_sting=NULL, path_shark='.', path_out='.', h='get', core
 
   if(run_foreach){
 
-    cl_sub = makeCluster(cores_per_subvolume, outfile=children_outfile)
-    registerDoSNOW(cl_sub)
+    # One cluster of cores_per_snapshot workers for the whole run (it used to be
+    # started again for every snapshot/subvolume group). The large constants are
+    # sent to each worker once; each task gets only the rows of its own galaxies.
+    cl = makeCluster(cores_per_snapshot, outfile=children_outfile)
+    registerDoSNOW(cl)
+    snow::clusterCall(cl, function(speclib, Dale_NormTot, filtout){
+      suppressPackageStartupMessages(library(Viperfish))
+      assign("speclib", speclib, envir = globalenv())
+      assign("Dale_NormTot", Dale_NormTot, envir = globalenv())
+      assign("filtout", filtout, envir = globalenv())
+      NULL
+    }, speclib, Dale_NormTot, filtout)
+
+    # Planck cosmology looked up once
+    planck = .planck_params()
 
     if(verbose){
       pb = txtProgressBar(max = length(subsnapIDs), style = 3)
-      progress = function(n) setTxtProgressBar(pb, n)
-      opts = list(progress=progress)
     }
 
-    outSED = foreach(i=seq_along(subsnapIDs), .combine=.dumpout, .init=temp_file_output, .final=.dumpin,
-                   .inorder=FALSE, .options.snow = if(verbose){opts}, .packages=c('Viperfish','bigmemory','doSNOW'))%dopar%{
-                     
+    mockloop = attach.big.matrix(mockpoint)
+    if(read_extinct){
+      extloop = attach.big.matrix(extinctionpoint)
+    }
+
+    for(i in seq_along(subsnapIDs)){
+
       cat(format(Sys.time(), "%X"), "Processing snapshot", i, "of", length(subsnapIDs), "\n")
       use = subsnapIDs[i]
-      mockloop = attach.big.matrix(mockpoint)
       select = which(mockloop[, 'subsnapID'] == use)
       snapshot = mockloop[select[1], 'snapshot']
       subvolume = mockloop[select[1], 'subvolume']
@@ -252,36 +268,28 @@ genSting = function(file_sting=NULL, path_shark='.', path_out='.', h='get', core
       zcos = mockloop[select, 'zcos']
       zobs = mockloop[select, 'zobs']
       read_start = Sys.time()
-      
+
       cat(format(read_start, "%X"), "Reading SFH for snapshot", i, "\n")
-      
+
       SFHsing_subsnap = getSFHsing(
         id_galaxy_sam = id_galaxy_sam,
         snapshot = snapshot,
         subvolume = subvolume,
         path_shark = path_shark
       )
-      
+
       read_end = Sys.time()
       cat(format(read_end, "%X"), "Read SFH for snapshot", i, "in", as.numeric(read_end - read_start, units = "secs"), "\n")
-      
-      SFRbulge_d_subsnap = SFHsing_subsnap$SFRbulge_d
-      SFRbulge_m_subsnap = SFHsing_subsnap$SFRbulge_m
-      SFRdisk_subsnap = SFHsing_subsnap$SFRdisk
-      Zbulge_d_subsnap = SFHsing_subsnap$Zbulge_d
-      Zbulge_m_subsnap = SFHsing_subsnap$Zbulge_m
-      Zdisk_subsnap = SFHsing_subsnap$Zdisk
 
       #define tau in extinction laws
       tau_screen_galaxies = matrix(ncol = 3, nrow = length(select)) #this is ordered as bulge (disk-ins), bulge (mergers), disks
       tau_birth_galaxies = matrix(ncol = 3, nrow = length(select)) #this is ordered as bulge (disk-ins), bulge (mergers), disks
-    
+
       pow_screen_galaxies = matrix(ncol = 3, nrow = length(select)) #this is ordered as bulge (disk-ins), bulge (mergers), disks
       pow_birth_galaxies = matrix(ncol = 3, nrow = length(select)) #this is ordered as bulge (disk-ins), bulge (mergers), disks
-    
+
       if(read_extinct){
          #read in disks
-         extloop=attach.big.matrix(extinctionpoint)
          select_ext=which(extloop[,'subsnapID']==use)
          tau_screen_galaxies[,3] = extloop[select_ext,'tau_screen_disk']
          tau_birth_galaxies[,3] = extloop[select_ext,'tau_birth_disk']
@@ -304,103 +312,125 @@ genSting = function(file_sting=NULL, path_shark='.', path_out='.', h='get', core
         pow_birth_galaxies[,] = pow_birth
       }
 
-      cl_snap = makeCluster(cores_per_snapshot, outfile=children_outfile)
-      registerDoSNOW(cl_snap)
+      # Split the galaxies into ~4 chunks per worker, each carrying only its own rows.
+      # Galaxy j uses SFH row j (as before). Rows beyond those found in Shark used to
+      # fail inside the tryCatch; they still give the same result (k > nvalid below).
+      nsel = length(select)
+      nkept = length(SFHsing_subsnap$keep)
+      Ntime_snap = dim(SFHsing_subsnap$SFRdisk)[2]
+      chunks = lapply(split(seq_len(nsel), ceiling(seq_len(nsel) / ceiling(nsel / (4 * cores_per_snapshot)))), function(jj){
+        jv = jj[jj <= nkept]
+        list(nj = length(jj), nvalid = length(jv),
+             id = id_galaxy_sky[SFHsing_subsnap$keep[jj]],
+             SFRbulge_d = SFHsing_subsnap$SFRbulge_d[jv,,drop=FALSE],
+             SFRbulge_m = SFHsing_subsnap$SFRbulge_m[jv,,drop=FALSE],
+             SFRdisk = SFHsing_subsnap$SFRdisk[jv,,drop=FALSE],
+             Zbulge_d = SFHsing_subsnap$Zbulge_d[jv,,drop=FALSE],
+             Zbulge_m = SFHsing_subsnap$Zbulge_m[jv,,drop=FALSE],
+             Zdisk = SFHsing_subsnap$Zdisk[jv,,drop=FALSE],
+             zobs = zobs[jj], zcos = zcos[jj],
+             tau_birth = tau_birth_galaxies[jj,,drop=FALSE],
+             tau_screen = tau_screen_galaxies[jj,,drop=FALSE],
+             pow_birth = pow_birth_galaxies[jj,,drop=FALSE],
+             pow_screen = pow_screen_galaxies[jj,,drop=FALSE])
+      })
+      rm(SFHsing_subsnap)
+
       cat(format(Sys.time(), "%X"), "Going into inner loop with", length(select), "elements\n")
       # Here we divide by h since the simulations output SFR in their native Msun/yr/h units.
-      tempout = foreach(j = seq_along(select)) %dopar% {
-         cat(format(Sys.time(), "%X"), "Calculating SED for galaxy", j, "of", length(select), "in snapshot", i, "\n")
-        if(mode == 'photom'){
-           tempSED = tryCatch(
-             data.table(id_galaxy_sky[SFHsing_subsnap$keep[j]],
-              rbind(unlist(genSED(
-  	            SFRbulge_d = SFRbulge_d_subsnap[j,]/h, 
-                SFRbulge_m = SFRbulge_m_subsnap[j,]/h, 
-                SFRdisk = SFRdisk_subsnap[j,]/h, 
-                Zbulge_d = Zbulge_d_subsnap[j,], 
-                Zbulge_m = Zbulge_m_subsnap[j,], 
-                Zdisk = Zdisk_subsnap[j,], 
-  
-                redshift = zobs[j],
-                time = time[1:dim(SFRdisk_subsnap)[2]]-cosdistTravelTime(zcos[j], ref='planck')*1e9, 
-  
-                tau_birth = tau_birth_galaxies[j,], 
-                tau_screen = tau_screen_galaxies[j,], 
-                pow_birth = pow_birth_galaxies[j,], 
-                pow_screen = pow_screen_galaxies[j,], 
-                alpha_SF_birth = alpha_SF_birth, 
-                alpha_SF_screen = alpha_SF_screen, 
-                alpha_SF_AGN = alpha_SF_AGN, 
-  
-  	            emission = emission,
-  	            
-                speclib = speclib, 
-                filtout = filtout, 
-                Dale = Dale_NormTot, 
-                sparse = sparse, 
+      tempout = foreach(ch = chunks, .packages = 'Viperfish',
+                        .noexport = c('speclib', 'Dale_NormTot', 'filtout', 'chunks', 'mockloop', 'extloop')) %dopar% {
+        tshift = function(z){cosdistTravelTime(z, H0=planck$H0, OmegaM=planck$OmegaM, OmegaL=planck$OmegaL, OmegaR=planck$OmegaR)*1e9}
+        do.call(rbind, lapply(seq_len(ch$nj), function(k){
+          if(mode == 'photom'){
+            if(k > ch$nvalid){return(NULL)}
+            tempSED = tryCatch(
+              data.table(ch$id[k],
+               rbind(unlist(genSED(
+                SFRbulge_d = ch$SFRbulge_d[k,]/h,
+                SFRbulge_m = ch$SFRbulge_m[k,]/h,
+                SFRdisk = ch$SFRdisk[k,]/h,
+                Zbulge_d = ch$Zbulge_d[k,],
+                Zbulge_m = ch$Zbulge_m[k,],
+                Zdisk = ch$Zdisk[k,],
+
+                redshift = ch$zobs[k],
+                time = time[1:Ntime_snap]-tshift(ch$zcos[k]),
+
+                tau_birth = ch$tau_birth[k,],
+                tau_screen = ch$tau_screen[k,],
+                pow_birth = ch$pow_birth[k,],
+                pow_screen = ch$pow_screen[k,],
+                alpha_SF_birth = alpha_SF_birth,
+                alpha_SF_screen = alpha_SF_screen,
+                alpha_SF_AGN = alpha_SF_AGN,
+
+                emission = emission,
+
+                speclib = speclib,
+                filtout = filtout,
+                Dale = Dale_NormTot,
+                sparse = sparse,
                 intSFR = intSFR,
-  
+
                 addradio_SF = addradio_SF,
                 waveout = waveout,
                 ff_frac_SF = ff_frac_SF,
                 ff_power_SF = ff_power_SF,
                 sy_power_SF = sy_power_SF,
-  	      
-  	            mode = mode)
-  	      ))), error = function(e) NULL)
-          #if(class(tempSED)=="try-error"){tempSED=NA}
-          return(tempSED)
-        }else if(mode == 'spectrum' | mode == 'spectra' | mode == 'spec' | mode == 'spectral'){
-          tempSED = tryCatch(genSED(
-            SFRbulge_d = SFRbulge_d_subsnap[j,]/h, 
-            SFRbulge_m = SFRbulge_m_subsnap[j,]/h, 
-            SFRdisk = SFRdisk_subsnap[j,]/h, 
-            Zbulge_d = Zbulge_d_subsnap[j,], 
-            Zbulge_m = Zbulge_m_subsnap[j,], 
-            Zdisk = Zdisk_subsnap[j,], 
-            
-            redshift = zobs[j],
-            time = time[1:dim(SFRdisk_subsnap)[2]]-cosdistTravelTime(zcos[j], ref='planck')*1e9, 
-            
-            tau_birth = tau_birth_galaxies[j,], 
-            tau_screen = tau_screen_galaxies[j,], 
-            pow_birth = pow_birth_galaxies[j,], 
-            pow_screen = pow_screen_galaxies[j,], 
-            alpha_SF_birth = alpha_SF_birth, 
-            alpha_SF_screen = alpha_SF_screen, 
-            alpha_SF_AGN = alpha_SF_AGN, 
-            
-            emission = emission,
-            
-            speclib = speclib, 
-            filtout = filtout, 
-            Dale = Dale_NormTot, 
-            sparse = sparse, 
-            intSFR = intSFR,
-            
-            addradio_SF = addradio_SF,
-            waveout = NULL,
-            ff_frac_SF = ff_frac_SF,
-            ff_power_SF = ff_power_SF,
-            sy_power_SF = sy_power_SF,
-            
-            mode = mode,
-            spec_range = spec_range + c(-100,100)), error = function(e) NULL)
-          return(data.table(id_galaxy_sky[SFHsing_subsnap$keep[j]], rbind(tempSED)))
-        }
+
+                mode = mode)
+          ))), error = function(e) NULL)
+            return(tempSED)
+          }else if(mode == 'spectrum' | mode == 'spectra' | mode == 'spec' | mode == 'spectral'){
+            if(k > ch$nvalid){return(data.table(ch$id[k], rbind(NULL)))}
+            tempSED = tryCatch(genSED(
+              SFRbulge_d = ch$SFRbulge_d[k,]/h,
+              SFRbulge_m = ch$SFRbulge_m[k,]/h,
+              SFRdisk = ch$SFRdisk[k,]/h,
+              Zbulge_d = ch$Zbulge_d[k,],
+              Zbulge_m = ch$Zbulge_m[k,],
+              Zdisk = ch$Zdisk[k,],
+
+              redshift = ch$zobs[k],
+              time = time[1:Ntime_snap]-tshift(ch$zcos[k]),
+
+              tau_birth = ch$tau_birth[k,],
+              tau_screen = ch$tau_screen[k,],
+              pow_birth = ch$pow_birth[k,],
+              pow_screen = ch$pow_screen[k,],
+              alpha_SF_birth = alpha_SF_birth,
+              alpha_SF_screen = alpha_SF_screen,
+              alpha_SF_AGN = alpha_SF_AGN,
+
+              emission = emission,
+
+              speclib = speclib,
+              filtout = filtout,
+              Dale = Dale_NormTot,
+              sparse = sparse,
+              intSFR = intSFR,
+
+              addradio_SF = addradio_SF,
+              waveout = NULL,
+              ff_frac_SF = ff_frac_SF,
+              ff_power_SF = ff_power_SF,
+              sy_power_SF = sy_power_SF,
+
+              mode = mode,
+              spec_range = spec_range + c(-100,100)), error = function(e) NULL)
+            return(data.table(ch$id[k], rbind(tempSED)))
+          }
+        }))
       }
-      
-      #put it all together
+      rm(chunks)
+
+      #put it all together (should always be a data.table now) and write this group out
       tempout = do.call(rbind, tempout)
-      
-      stopCluster(cl_snap)
-      # if(mode == 'photom'){
-      #   return(as.data.table(rbind(tempout)))
-      # }else if(mode == 'spectrum' | mode == 'spectra' | mode == 'spec' | mode == 'spectral'){
-      #   return(tempout)
-      # }
-      #should always be a data.table now
-      return(tempout)
+      .dumpout(temp_file_output, tempout)
+      if(verbose){
+        setTxtProgressBar(pb, i)
+      }
     }
 
     warnings()
@@ -408,7 +438,8 @@ genSting = function(file_sting=NULL, path_shark='.', path_out='.', h='get', core
       close(pb)
     }
 
-    stopCluster(cl_sub)
+    stopCluster(cl)
+    outSED = .dumpin(temp_file_output)
   }
 
 
@@ -538,3 +569,17 @@ process_spec_dump = function(temp_file_input, final_file_output='Stingray-spec.c
 # .filedump=function(temp_file_output='temp.csv', data){
 #   fwrite(x=data, file='temp.csv', append=TRUE)
 # }
+
+# The values cosdistTravelTime(..., ref='planck') uses, looked up once. Mirrors
+# celestial:::.getcos and the ref branch of the celestial cosdist functions.
+.planck_params = function(){
+  cosref = NULL
+  utils::data("cosref", package = "celestial", envir = environment())
+  allownames = tolower(as.character(cosref[, "Ref"]))
+  params = as.numeric(cosref[allownames == 'planck', ])
+  names(params) = colnames(cosref)
+  list(H0 = as.numeric(params["H0"]),
+       OmegaM = as.numeric(params["OmegaM"]),
+       OmegaL = as.numeric(params["OmegaL"]),
+       OmegaR = if(is.na(params["OmegaR"])) 0 else as.numeric(params["OmegaR"]))
+}
